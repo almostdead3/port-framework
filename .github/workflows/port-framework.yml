@@ -39,10 +39,9 @@ jobs:
       - name: Download smali/baksmali
         run: |
           mkdir -p tools
-          for t in smali baksmali; do
-            curl -fsSL -o tools/$t.jar \
-              https://github.com/JesusFreke/smali/releases/download/v${SMALI_VER}/$t-${SMALI_VER}.jar
-          done
+          curl -fsSL -o tools/baksmali.jar "https://github.com/baksmali/smali/releases/download/v${SMALI_VER}/baksmali-${SMALI_VER}.jar"
+          curl -fsSL -o tools/smali.jar "https://github.com/baksmali/smali/releases/download/v${SMALI_VER}/smali-${SMALI_VER}.jar"
+          ls -la tools
 
       - name: Decompile jars
         run: |
