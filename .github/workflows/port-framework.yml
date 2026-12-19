@@ -1,0 +1,172 @@
+name: Port Baikal framework features
+
+on:
+  workflow_dispatch:
+
+jobs:
+  port:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SRC_JAR: framework1.jar           # Baikal framework (has the features)
+      TGT_JAR: framework.jar            # target framework (to be patched)
+      BASE_JAR: stock/framework.jar     # optional: stock base framework for 3-way merge
+      SMALI_VER: 2.5.2
+      RELEASE_REPO: ${{ github.repository }}
+      RELEASE_TAG: ""                   # leave empty to use the latest release of port-framework
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Download jars from port-framework release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p stock
+          if [ -n "$RELEASE_TAG" ]; then
+            TAG_ARG="$RELEASE_TAG"
+          else
+            TAG_ARG=""
+          fi
+          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "framework1.jar" --dir . --clobber
+          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "framework.jar" --dir . --clobber
+          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "BaikalExtras.apk" --dir . --clobber || true
+          ls -la
+
+      - name: Download smali/baksmali
+        run: |
+          mkdir -p tools
+          for t in smali baksmali; do
+            curl -fsSL -o tools/$t.jar \
+              https://github.com/JesusFreke/smali/releases/download/v${SMALI_VER}/$t-${SMALI_VER}.jar
+          done
+
+      - name: Decompile jars
+        run: |
+          decompile() {  # $1 jar  $2 outdir
+            mkdir -p "$2" "$2.raw"
+            unzip -q -o "$1" 'classes*.dex' -d "$2.raw"
+            for d in "$2.raw"/classes*.dex; do
+              n=$(basename "$d" .dex)
+              java -jar tools/baksmali.jar d "$d" -o "$2/$n"
+            done
+          }
+          decompile "$SRC_JAR" work/src
+          decompile "$TGT_JAR" work/tgt
+          if [ -f "$BASE_JAR" ]; then decompile "$BASE_JAR" work/base; fi
+
+      - name: Port features
+        run: |
+          cat > port.py <<'EOF'
+          import os, re, subprocess, sys, tempfile, difflib
+
+          RX = re.compile(r'baikal|spoof|attestation|hidedev|hidedeveloper|devmode|developermode|devicemodel', re.I)
+
+          def index(root):
+              idx = {}
+              if not os.path.isdir(root):
+                  return idx
+              for dex in sorted(os.listdir(root)):
+                  for dp, _, fs in os.walk(os.path.join(root, dex)):
+                      for f in fs:
+                          if f.endswith('.smali'):
+                              full = os.path.join(dp, f)
+                              rel = os.path.relpath(full, os.path.join(root, dex))
+                              idx[rel] = (dex, full)
+              return idx
+
+          def read(p):
+              with open(p, encoding='utf-8', errors='surrogateescape') as f:
+                  return f.read()
+
+          def write(p, s):
+              os.makedirs(os.path.dirname(p), exist_ok=True)
+              with open(p, 'w', encoding='utf-8', errors='surrogateescape') as f:
+                  f.write(s)
+
+          src, tgt, base = index('work/src'), index('work/tgt'), index('work/base')
+          tgt_dexes = sorted({d for d, _ in tgt.values()})
+          log = []
+
+          def filtered_merge(t_txt, s_txt):
+              t, s = t_txt.splitlines(True), s_txt.splitlines(True)
+              out = []
+              for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, t, s, autojunk=False).get_opcodes():
+                  if tag == 'equal':
+                      out += t[i1:i2]
+                  elif RX.search(''.join(s[j1:j2])):
+                      out += s[j1:j2]
+                  else:
+                      out += t[i1:i2]
+              return ''.join(out)
+
+          for rel, (sdex, spath) in sorted(src.items()):
+              s_txt = read(spath)
+              hit = RX.search(rel) or RX.search(s_txt)
+              if rel not in tgt:
+                  if not hit:
+                      continue
+                  dex = sdex if sdex in tgt_dexes else 'classes'
+                  write(os.path.join('work/tgt', dex, rel), s_txt)
+                  log.append(f'NEW    {rel} -> {dex}')
+                  continue
+              tdex, tpath = tgt[rel]
+              t_txt = read(tpath)
+              if t_txt == s_txt:
+                  continue
+              if rel in base:
+                  b_txt = read(base[rel][1])
+                  if b_txt == s_txt:
+                      continue
+                  with tempfile.TemporaryDirectory() as td:
+                      paths = []
+                      for name, txt in (('t', t_txt), ('b', b_txt), ('s', s_txt)):
+                          p = os.path.join(td, name)
+                          write(p, txt)
+                          paths.append(p)
+                      r = subprocess.run(['git', 'merge-file', '-p'] + paths,
+                                         capture_output=True)
+                      merged = r.stdout.decode('utf-8', 'surrogateescape')
+                  if r.returncode == 0:
+                      write(tpath, merged); log.append(f'MERGED {rel}')
+                  elif r.returncode > 0:
+                      write(tpath, merged); log.append(f'CONFLICT {rel} ({r.returncode} hunks, check <<<<<<< markers)')
+                  else:
+                      log.append(f'FAILED {rel}')
+              elif hit:
+                  new = filtered_merge(t_txt, s_txt)
+                  if new != t_txt:
+                      write(tpath, new); log.append(f'PATCHED {rel}')
+
+          with open('port.log', 'w') as f:
+              f.write('\n'.join(log))
+          print('\n'.join(log))
+          if any(l.startswith('CONFLICT') for l in log):
+              print('::warning::Conflicts present - see port.log')
+          EOF
+          python3 port.py
+
+      - name: Rebuild jar
+        run: |
+          mkdir -p out dex_out
+          cp "$TGT_JAR" out/framework.jar
+          for d in work/tgt/classes*; do
+            n=$(basename "$d")
+            java -jar tools/smali.jar a "$d" -o "dex_out/$n.dex"
+          done
+          cd dex_out
+          zip -q -0 ../out/framework.jar classes*.dex
+          cd ..
+          unzip -l out/framework.jar | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-framework
+          path: |
+            out/framework.jar
+            port.log
