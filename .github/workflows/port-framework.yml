@@ -16,9 +16,12 @@ jobs:
       RELEASE_REPO: ${{ github.repository }}
       SRC_TAG: bos
       TGT_TAG: original
-      NEW_DEX: classes5
+      # Reuse an existing dex (keeps dex COUNT identical to stock framework.jar,
+      # instead of adding a brand new classes5.dex). classes4 has the most
+      # free method/field/type ids (12405/65536 used), so it's the safest slot.
+      NEW_DEX: classes4
       # Edit this list any time (add/remove apps) and just re-run the workflow.
-      AUTO_PACKAGES: "com.google.android.gms,com.android.vending,com.google.android.gsf,com.google.android.apps.nbu.paisa.user,com.phonepe.app"
+      AUTO_PACKAGES: "com.something.app,com.xyz.app,com.abcd.app"
       SPOOF_MODEL: "Pixel 6 Pro"
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +60,7 @@ jobs:
           decompile "$SRC_JAR" work/src
           decompile "$TGT_JAR" work/tgt
 
-      - name: Port new baikalos classes only (into NEW_DEX, no merging)
+      - name: Port new baikalos classes only (into NEW_DEX, no new dex, no merging)
         run: |
           cat > port.py <<'EOF'
           import os, re, shutil
@@ -78,6 +81,9 @@ jobs:
           src = index('work/src')
           tgt = index('work/tgt')
           new_dex = os.environ['NEW_DEX']
+          if not os.path.isdir(os.path.join('work/tgt', new_dex)):
+              raise SystemExit(f'::error::{new_dex} does not exist in work/tgt - pick a real dex name (classes, classes2, classes3, classes4, ...)')
+
           log = []
           for rel, spath in sorted(src.items()):
               if not RX.search(rel):
@@ -239,7 +245,6 @@ jobs:
               body.append('    return-void')
               body.append('    :auto_skip')
           else:
-              # empty AUTO_PACKAGES = force for every app
               body.append('    const/4 v10, 0x1')
               body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sHideDevMode:Z')
               body.append('    sput-boolean v10, Lcom/android/internal/baikalos/BaikalSpoofer;->sPreventHwKeyAttestation:Z')
@@ -264,15 +269,12 @@ jobs:
           ERR = re.compile(r'\[\d+,\d+\]')
 
           changed = set()
-
-          # files named in port.log (NEW ...)
           if os.path.exists('port.log'):
               for line in open('port.log'):
                   m = re.match(r'NEW\s+(\S+)\s*->', line)
                   if m:
                       changed.add(m.group(1))
 
-          # the files we hand-patch every run, regardless of port.log
           for root, _, files in os.walk('work/tgt'):
               for f in files:
                   if f in ('Instrumentation.smali', 'KeyStore.smali', 'BaikalSpoofer.smali'):
@@ -280,7 +282,6 @@ jobs:
                       parts = rel.split(os.sep, 1)
                       changed.add(parts[1] if len(parts) > 1 else parts[0])
 
-          # resolve each relative path to its actual file(s) under work/tgt
           paths = []
           for root, _, files in os.walk('work/tgt'):
               for f in files:
@@ -337,7 +338,7 @@ jobs:
           PYEOF
           done
 
-      - name: Rebuild jar
+      - name: Rebuild jar (same dex count as stock)
         run: |
           set -euo pipefail
           mkdir -p out dex_out
@@ -347,6 +348,9 @@ jobs:
             java -jar tools/smali.jar a --api "$API_LEVEL" "$d" -o "dex_out/$n.dex"
           done
           ls -la dex_out
+          echo "dex file count must match stock jar:"
+          unzip -l "$TGT_JAR" | grep -c '\.dex$'
+          ls dex_out/*.dex | wc -l
           zip -q -d out/framework.jar 'classes*.dex' || true
           (cd dex_out && zip -q -0 ../out/framework.jar classes*.dex)
           unzip -l out/framework.jar | grep dex
