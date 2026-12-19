@@ -9,14 +9,15 @@ jobs:
     permissions:
       contents: read
     env:
-      SRC_JAR: framework1.jar           # Baikal framework (has the features)
-      TGT_JAR: framework.jar            # target framework (to be patched)
-      BASE_JAR: stock/framework.jar     # optional: stock base framework for 3-way merge
+      SRC_JAR: framework1.jar
+      TGT_JAR: framework.jar
+      BASE_JAR: stock/framework.jar
       SMALI_VER: 2.5.2
+      API_LEVEL: 30
       RELEASE_REPO: ${{ github.repository }}
-      SRC_TAG: bos                      # release tag that holds framework1.jar
-      TGT_TAG: original                 # release tag that holds framework.jar
-      AUTO_PACKAGES: "com.something.app,com.xyz.app,com.abcd.app"   # features always ON for these apps
+      SRC_TAG: bos
+      TGT_TAG: original
+      AUTO_PACKAGES: "com.something.app,com.xyz.app,com.abcd.app"
       SPOOF_MODEL: "Pixel 6 Pro"
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +34,6 @@ jobs:
           mkdir -p stock
           gh release download "$SRC_TAG" --repo "$RELEASE_REPO" --pattern "framework1.jar" --dir . --clobber
           gh release download "$TGT_TAG" --repo "$RELEASE_REPO" --pattern "framework.jar" --dir . --clobber
-          gh release download "$SRC_TAG" --repo "$RELEASE_REPO" --pattern "BaikalExtras.apk" --dir . --clobber || true
           ls -la
 
       - name: Download smali/baksmali
@@ -45,12 +45,12 @@ jobs:
 
       - name: Decompile jars
         run: |
-          decompile() {  # $1 jar  $2 outdir
+          decompile() {
             mkdir -p "$2" "$2.raw"
             unzip -q -o "$1" 'classes*.dex' -d "$2.raw"
             for d in "$2.raw"/classes*.dex; do
               n=$(basename "$d" .dex)
-              java -jar tools/baksmali.jar d "$d" -o "$2/$n"
+              java -jar tools/baksmali.jar d --api "$API_LEVEL" "$d" -o "$2/$n"
             done
           }
           decompile "$SRC_JAR" work/src
@@ -309,7 +309,7 @@ jobs:
           cp "$TGT_JAR" out/framework.jar
           for d in work/tgt/classes*; do
             n=$(basename "$d")
-            java -jar tools/smali.jar a "$d" -o "dex_out/$n.dex"
+            java -jar tools/smali.jar a --api "$API_LEVEL" "$d" -o "dex_out/$n.dex"
           done
           cd dex_out
           zip -q -0 ../out/framework.jar classes*.dex
