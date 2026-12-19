@@ -148,18 +148,25 @@ jobs:
           EOF
           python3 port.py
 
+      - name: List candidate feature methods (debug)
+        run: |
+          echo "---- candidate methods in work/tgt ----"
+          grep -rIEi --include=*.smali '^\.method .*(spoof|attest|hidedev|devmode|developermode|forcesw|forcesoftware|shouldhide|shouldforce|baikal|devicemodel)[^(]*\(' work/tgt | sed 's#^work/tgt/##' | head -300 || true
+
       - name: Force features ON for selected apps
         run: |
           cat > auto.py <<'EOF'
           import os, re
 
-          PKGS = [p.strip() for p in os.environ['AUTO_PACKAGES'].split(',') if p.strip()]
+          PKGS = [p.strip() for p in os.environ.get('AUTO_PACKAGES', '').split(',') if p.strip()]
           MODEL = os.environ.get('SPOOF_MODEL', 'Pixel 6 Pro')
 
           BOOL_RX = re.compile(
-              r'(forcesw|swattest|forcesoftware|softwareattest|hidedev|hidedeveloper|hidedevmode|'
-              r'spoofdevice|spoofmodel|isspoof|shouldspoof|shouldhide|shouldforce)', re.I)
-          STR_RX = re.compile(r'(spoofdevicemodel|spoofmodel|getspoofedmodel|getdevicemodelspoof|getspoofeddevicemodel)', re.I)
+              r'(forcesw|swattest|forcesoftware|softwareattest|software_attest|hidedev|hidedeveloper|hidedevmode|'
+              r'hide_dev|spoof|isattest|shouldattest|attestation|shouldhide|shouldforce|forceattest|'
+              r'devmodehide|hidedevopt|baikal)', re.I)
+          NEG_RX = re.compile(r'(disable|unspoof|isnot|notspoof|clear|reset|remove|unset|register|listener|callback)', re.I)
+          STR_RX = re.compile(r'(spoof.*model|model.*spoof|devicemodelspoof|spoofeddevice|getspoofed)', re.I)
 
           METHOD_RX = re.compile(r'^\.method\s+(?P<mods>(?:[\w-]+\s+)*)(?P<name>[\w$<>-]+)\((?P<params>[^)]*)\)(?P<ret>\S+)\s*$')
 
@@ -208,13 +215,22 @@ jobs:
 
           def build_stub(ret, tmp, tmp2, pkg_reg_expr, uid):
               lines = []
+              if not PKGS:
+                  # no package filter: always ON
+                  if ret == 'Z':
+                      lines.append(f'    const/4 v{tmp2}, 0x1')
+                      lines.append(f'    return v{tmp2}')
+                  else:
+                      lines.append(f'    const-string v{tmp2}, "{MODEL}"')
+                      lines.append(f'    return-object v{tmp2}')
+                  return lines
               if pkg_reg_expr is None:
-                  lines.append(f'    invoke-static {{}}, Landroid/app/ActivityThread;->currentPackageName()Ljava/lang/String;')
+                  lines.append('    invoke-static {}, Landroid/app/ActivityThread;->currentPackageName()Ljava/lang/String;')
                   lines.append(f'    move-result-object v{tmp}')
                   pkg = f'v{tmp}'
               else:
                   pkg = pkg_reg_expr
-              for k, p in enumerate(PKGS):
+              for p in PKGS:
                   lines.append(f'    const-string v{tmp2}, "{p}"')
                   lines.append(f'    invoke-virtual {{v{tmp2}, {pkg}}}, Ljava/lang/Object;->equals(Ljava/lang/Object;)Z')
                   lines.append(f'    move-result v{tmp2}')
@@ -249,18 +265,25 @@ jobs:
                           out.append(line); i += 1; continue
                       mods = m.group('mods').split()
                       name, params, ret = m.group('name'), m.group('params'), m.group('ret')
-                      want = (ret == 'Z' and BOOL_RX.search(name)) or (ret == 'Ljava/lang/String;' and STR_RX.search(name))
+                      want = ((ret == 'Z' and BOOL_RX.search(name) and not NEG_RX.search(name))
+                              or (ret == 'Ljava/lang/String;' and STR_RX.search(name)))
                       if (not want or 'abstract' in mods or 'native' in mods
                               or name in ('<init>', '<clinit>')):
                           out.append(line); i += 1; continue
                       j = i + 1
                       while j < len(lines) and not lines[j].strip().startswith(('.locals', '.registers', '.end method')):
                           j += 1
-                      if j >= len(lines) or not lines[j].strip().startswith('.locals'):
+                      if j >= len(lines) or not lines[j].strip().startswith(('.locals', '.registers')):
                           out.append(line); i += 1; continue
-                      locals_n = int(lines[j].split()[1])
                       is_static = 'static' in mods
                       preg = count_param_regs(params) + (0 if is_static else 1)
+                      n_val = int(lines[j].split()[1])
+                      if lines[j].strip().startswith('.registers'):
+                          locals_n = n_val - preg
+                      else:
+                          locals_n = n_val
+                      if locals_n < 0:
+                          out.append(line); i += 1; continue
                       total_new = locals_n + 2 + preg
                       if total_new > 16:
                           out.append(line); i += 1; continue
@@ -299,7 +322,7 @@ jobs:
               fh.write('\n' + '\n'.join(f'AUTO-ON {p}' for p in patched))
           print('\n'.join(f'AUTO-ON {p}' for p in patched))
           if not patched:
-              print('::warning::No per-app feature methods found to force ON - check method name patterns')
+              print('::warning::No per-app feature methods found to force ON - check the candidate list above')
           EOF
           python3 auto.py
 
