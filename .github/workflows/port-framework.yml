@@ -14,7 +14,10 @@ jobs:
       BASE_JAR: stock/framework.jar     # optional: stock base framework for 3-way merge
       SMALI_VER: 2.5.2
       RELEASE_REPO: ${{ github.repository }}
-      RELEASE_TAG: ""                   # leave empty to use the latest release of port-framework
+      SRC_TAG: bos                      # release tag that holds framework1.jar
+      TGT_TAG: original                 # release tag that holds framework.jar
+      AUTO_PACKAGES: "com.something.app,com.xyz.app,com.abcd.app"   # features always ON for these apps
+      SPOOF_MODEL: "Pixel 6 Pro"
     steps:
       - uses: actions/checkout@v4
 
@@ -23,19 +26,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Download jars from port-framework release
+      - name: Download jars from port-framework releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p stock
-          if [ -n "$RELEASE_TAG" ]; then
-            TAG_ARG="$RELEASE_TAG"
-          else
-            TAG_ARG=""
-          fi
-          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "framework1.jar" --dir . --clobber
-          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "framework.jar" --dir . --clobber
-          gh release download $TAG_ARG --repo "$RELEASE_REPO" --pattern "BaikalExtras.apk" --dir . --clobber || true
+          gh release download "$SRC_TAG" --repo "$RELEASE_REPO" --pattern "framework1.jar" --dir . --clobber
+          gh release download "$TGT_TAG" --repo "$RELEASE_REPO" --pattern "framework.jar" --dir . --clobber
+          gh release download "$SRC_TAG" --repo "$RELEASE_REPO" --pattern "BaikalExtras.apk" --dir . --clobber || true
           ls -la
 
       - name: Download smali/baksmali
@@ -150,6 +148,161 @@ jobs:
               print('::warning::Conflicts present - see port.log')
           EOF
           python3 port.py
+
+      - name: Force features ON for selected apps
+        run: |
+          cat > auto.py <<'EOF'
+          import os, re
+
+          PKGS = [p.strip() for p in os.environ['AUTO_PACKAGES'].split(',') if p.strip()]
+          MODEL = os.environ.get('SPOOF_MODEL', 'Pixel 6 Pro')
+
+          BOOL_RX = re.compile(
+              r'(forcesw|swattest|forcesoftware|softwareattest|hidedev|hidedeveloper|hidedevmode|'
+              r'spoofdevice|spoofmodel|isspoof|shouldspoof|shouldhide|shouldforce)', re.I)
+          STR_RX = re.compile(r'(spoofdevicemodel|spoofmodel|getspoofedmodel|getdevicemodelspoof|getspoofeddevicemodel)', re.I)
+
+          METHOD_RX = re.compile(r'^\.method\s+(?P<mods>(?:[\w-]+\s+)*)(?P<name>[\w$<>-]+)\((?P<params>[^)]*)\)(?P<ret>\S+)\s*$')
+
+          def count_param_regs(params):
+              n, i = 0, 0
+              while i < len(params):
+                  c = params[i]
+                  if c in 'JD':
+                      n += 2; i += 1
+                  elif c == 'L':
+                      i = params.index(';', i) + 1; n += 1
+                  elif c == '[':
+                      while params[i] == '[':
+                          i += 1
+                      if params[i] == 'L':
+                          i = params.index(';', i) + 1
+                      else:
+                          i += 1
+                      n += 1
+                  else:
+                      i += 1; n += 1
+              return n
+
+          def first_string_param(params):
+              idx, i = 0, 0
+              while i < len(params):
+                  c = params[i]
+                  if c in 'JD':
+                      idx += 2; i += 1
+                  elif c == 'L':
+                      j = params.index(';', i) + 1
+                      if params[i:j] == 'Ljava/lang/String;':
+                          return idx
+                      i = j; idx += 1
+                  elif c == '[':
+                      while params[i] == '[':
+                          i += 1
+                      if params[i] == 'L':
+                          i = params.index(';', i) + 1
+                      else:
+                          i += 1
+                      idx += 1
+                  else:
+                      i += 1; idx += 1
+              return None
+
+          def build_stub(ret, tmp, tmp2, pkg_reg_expr, uid):
+              lines = []
+              if pkg_reg_expr is None:
+                  lines.append(f'    invoke-static {{}}, Landroid/app/ActivityThread;->currentPackageName()Ljava/lang/String;')
+                  lines.append(f'    move-result-object v{tmp}')
+                  pkg = f'v{tmp}'
+              else:
+                  pkg = pkg_reg_expr
+              for k, p in enumerate(PKGS):
+                  lines.append(f'    const-string v{tmp2}, "{p}"')
+                  lines.append(f'    invoke-virtual {{v{tmp2}, {pkg}}}, Ljava/lang/Object;->equals(Ljava/lang/Object;)Z')
+                  lines.append(f'    move-result v{tmp2}')
+                  lines.append(f'    if-nez v{tmp2}, :auto_on_{uid}')
+              lines.append(f'    goto :auto_orig_{uid}')
+              lines.append(f'    :auto_on_{uid}')
+              if ret == 'Z':
+                  lines.append(f'    const/4 v{tmp2}, 0x1')
+                  lines.append(f'    return v{tmp2}')
+              else:
+                  lines.append(f'    const-string v{tmp2}, "{MODEL}"')
+                  lines.append(f'    return-object v{tmp2}')
+              lines.append(f'    :auto_orig_{uid}')
+              return lines
+
+          patched = []
+          uid = 0
+          for root, dirs, files in os.walk('work/tgt'):
+              for f in files:
+                  if not f.endswith('.smali'):
+                      continue
+                  path = os.path.join(root, f)
+                  with open(path, encoding='utf-8', errors='surrogateescape') as fh:
+                      lines = fh.read().split('\n')
+                  changed = False
+                  out = []
+                  i = 0
+                  while i < len(lines):
+                      line = lines[i]
+                      m = METHOD_RX.match(line)
+                      if not m:
+                          out.append(line); i += 1; continue
+                      mods = m.group('mods').split()
+                      name, params, ret = m.group('name'), m.group('params'), m.group('ret')
+                      want = (ret == 'Z' and BOOL_RX.search(name)) or (ret == 'Ljava/lang/String;' and STR_RX.search(name))
+                      if (not want or 'abstract' in mods or 'native' in mods
+                              or name in ('<init>', '<clinit>')):
+                          out.append(line); i += 1; continue
+                      j = i + 1
+                      while j < len(lines) and not lines[j].strip().startswith(('.locals', '.registers', '.end method')):
+                          j += 1
+                      if j >= len(lines) or not lines[j].strip().startswith('.locals'):
+                          out.append(line); i += 1; continue
+                      locals_n = int(lines[j].split()[1])
+                      is_static = 'static' in mods
+                      preg = count_param_regs(params) + (0 if is_static else 1)
+                      total_new = locals_n + 2 + preg
+                      if total_new > 16:
+                          out.append(line); i += 1; continue
+                      tmp, tmp2 = locals_n, locals_n + 1
+                      sp = first_string_param(params)
+                      pkg_expr = None
+                      if sp is not None:
+                          pkg_expr = f'p{sp + (0 if is_static else 1)}'
+                      uid += 1
+                      stub = build_stub(ret, tmp, tmp2, pkg_expr, uid)
+                      out.extend(lines[i:j])
+                      out.append(f'    .locals {locals_n + 2}')
+                      k = j + 1
+                      depth_ann = 0
+                      while k < len(lines):
+                          s = lines[k].strip()
+                          if s.startswith('.annotation'):
+                              depth_ann += 1
+                          elif s.startswith('.end annotation'):
+                              depth_ann -= 1
+                              out.append(lines[k]); k += 1
+                              continue
+                          if depth_ann > 0 or s.startswith(('.param', '.end param', '.prologue', '.line', '.local', '.annotation')) or s == '':
+                              out.append(lines[k]); k += 1
+                          else:
+                              break
+                      out.extend(stub)
+                      i = k
+                      changed = True
+                      patched.append(f'{os.path.relpath(path, "work/tgt")}::{name}')
+                  if changed:
+                      with open(path, 'w', encoding='utf-8', errors='surrogateescape') as fh:
+                          fh.write('\n'.join(out))
+
+          with open('port.log', 'a') as fh:
+              fh.write('\n' + '\n'.join(f'AUTO-ON {p}' for p in patched))
+          print('\n'.join(f'AUTO-ON {p}' for p in patched))
+          if not patched:
+              print('::warning::No per-app feature methods found to force ON - check method name patterns')
+          EOF
+          python3 auto.py
 
       - name: Rebuild jar
         run: |
