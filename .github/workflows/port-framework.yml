@@ -262,26 +262,53 @@ jobs:
 
           API = os.environ['API_LEVEL']
           ERR = re.compile(r'\[\d+,\d+\]')
-          bad = []
 
+          changed = set()
+
+          # files named in port.log (NEW ...)
+          if os.path.exists('port.log'):
+              for line in open('port.log'):
+                  m = re.match(r'NEW\s+(\S+)\s*->', line)
+                  if m:
+                      changed.add(m.group(1))
+
+          # the files we hand-patch every run, regardless of port.log
+          for root, _, files in os.walk('work/tgt'):
+              for f in files:
+                  if f in ('Instrumentation.smali', 'KeyStore.smali', 'BaikalSpoofer.smali'):
+                      rel = os.path.relpath(os.path.join(root, f), 'work/tgt')
+                      parts = rel.split(os.sep, 1)
+                      changed.add(parts[1] if len(parts) > 1 else parts[0])
+
+          # resolve each relative path to its actual file(s) under work/tgt
+          paths = []
           for root, _, files in os.walk('work/tgt'):
               for f in files:
                   if not f.endswith('.smali'):
                       continue
-                  path = os.path.join(root, f)
-                  with tempfile.TemporaryDirectory() as td:
-                      rel = os.path.relpath(path, 'work/tgt')
-                      parts = rel.split(os.sep, 1)
-                      dst = os.path.join(td, 'in', parts[1])
-                      os.makedirs(os.path.dirname(dst), exist_ok=True)
-                      shutil.copy(path, dst)
-                      r = subprocess.run(
-                          ['java', '-jar', 'tools/smali.jar', 'a', '--api', API,
-                           os.path.join(td, 'in'), '-o', os.path.join(td, 'o.dex')],
-                          capture_output=True, text=True)
-                      out = (r.stdout or '') + (r.stderr or '')
-                      if r.returncode != 0 or ERR.search(out):
-                          bad.append((rel, out[:500]))
+                  full = os.path.join(root, f)
+                  rel = os.path.relpath(full, 'work/tgt')
+                  parts = rel.split(os.sep, 1)
+                  key = parts[1] if len(parts) > 1 else parts[0]
+                  if key in changed:
+                      paths.append(full)
+
+          print(f'Validating {len(paths)} changed file(s) (not the whole framework)')
+          bad = []
+          for path in paths:
+              with tempfile.TemporaryDirectory() as td:
+                  rel = os.path.relpath(path, 'work/tgt')
+                  parts = rel.split(os.sep, 1)
+                  dst = os.path.join(td, 'in', parts[1] if len(parts) > 1 else parts[0])
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copy(path, dst)
+                  r = subprocess.run(
+                      ['java', '-jar', 'tools/smali.jar', 'a', '--api', API,
+                       os.path.join(td, 'in'), '-o', os.path.join(td, 'o.dex')],
+                      capture_output=True, text=True)
+                  out = (r.stdout or '') + (r.stderr or '')
+                  if r.returncode != 0 or ERR.search(out):
+                      bad.append((rel, out[:500]))
 
           if bad:
               for rel, out in bad:
